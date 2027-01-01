@@ -1,3 +1,5 @@
 /tools/
 /build/
 /dist/
+/out/
+LOCAL_STATUS.md

@@ -1,0 +1,13 @@
+{
+  "version": "v0.1.1",
+  "files": {
+    "STFU.elf": {
+      "bytes": 304808,
+      "sha256": "0c3e6f2cfc4fbbdd4e0ebd11fd7de971ac6eb51334d11a63e15fc55c2e7e1e93"
+    },
+    "STFU-restore.elf": {
+      "bytes": 304024,
+      "sha256": "4d19e98ff18ed048e84976b017d51648b63eec1e237693222431b9f21acb52c1"
+    }
+  }
+}

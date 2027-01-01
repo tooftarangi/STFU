@@ -1,24 +1,41 @@
-# STFU v0.1.0 — Experimental
+# STFU v0.1.1 — Experimental
 
-Standalone PS5 debug-notification suppression with a companion restore payload.
-No etaHEN, OnionHEN or nexHEN dependency. Intended for Kstuff standalone on firmware
-14.23 with a compatible ELF loader.
+Fixes startup and notification descriptor discovery. The user confirmed that
+notification suppression now works on firmware 14.23 with Kstuff and Payload
+Manager. This confirmation applies to one setup; restore behavior on the console
+and rest-mode survival remain unverified.
 
-**Not tested on a PS5. Firmware 14.23 compatibility is unverified. A ShellUI hook
-may crash or restart the console UI.**
+Changes:
+
+- Compile the patched SDK runtime from source, including the existing SDK
+  0x14230000 layout mapping and clean startup error returns.
+- Suppress reads from all verified notification-device handles using a bitmap,
+  including the observed pair of descriptors 39 and 93.
+- Capture raw syscall results and carry immediately after the syscall
+  instruction, before libkernel's error handler changes them. Closed descriptors
+  no longer abort discovery with a missing errno.
+- Validate scratch memory and remove the unsupported kern.proc.filedesc request.
+- Include startup logging, improved diagnostics, local tool discovery and the
+  complete patched runtime source.
 
 Downloads:
 
-- `STFU.elf`: enable suppression.
-- `STFU-restore.elf`: disable suppression.
-- `STFU-v0.1.0.zip`: both ELFs, full project source, build/send/test scripts,
-  license and third-party source archive.
+- `STFU.elf`: enable suppression; 304,808 bytes.
+- `STFU-restore.elf`: switch the matching filter to pass-through; 304,024 bytes.
+- `STFU-v0.1.1.zip`: both ELFs, full project source, scripts, license and SDK
+  source archive.
 - `SHA256SUMS.txt`: checksums for the ELFs and release ZIP.
 
-The filter remains in one 16 KB ShellUI allocation after the installer exits.
-Restore mode switches it to pass-through; rebooting removes the hook entirely.
+STFU exits after installing its filter, so it does not remain in the active
+process list. Confirm success through `STFU: filter installed` or
+`STFU: debug notifications suppressed` in loader/kernel output. Upload success
+alone does not prove installation.
 
-Local validation: eight execution tests passed, including unrelated reads,
-errors/errno, restore mode, and 10,000 consecutive notifications without stack
-growth. Both ELFs passed layout, dependency and relocation checks. PowerShell
-scripts passed syntax parsing. No payload was sent to a console during development.
+The filter stays in a 16 KB ShellUI allocation. Restore disables suppression;
+rebooting removes the hook. Older filter versions require their matching restore
+payload or a reboot; reboot before installing a different filter version.
+
+Local validation: both ELFs passed layout, dependency, relocation and static
+startup checks. The expanded native regression harness compiled but was not
+executed for this release. See `VALIDATION.md` for details. No console connection
+was made by the assistant; console confirmation was supplied by the user.

@@ -744,8 +744,12 @@ sys_ptrace(int request, pid_t pid, caddr_t addr, int data) {
   errno = 0;
   if((authid = kernel_get_ucred_authid(mypid))
      && !kernel_set_ucred_authid(mypid, 0x4800000000010003l)) {
-    /* SDK v0.50 exposes the ptrace wrapper instead of variadic syscall(). */
-    ret = ptrace(request, pid, addr, data);
+    /* The v0.50 libc ptrace stub uses an unapproved syscall site on PS5.
+     * Route through the runtime's libkernel site, retaining carry/errno. */
+    extern long stfu_ptrace_syscall(int, pid_t, caddr_t, int);
+    long raw_result = stfu_ptrace_syscall(request, pid, addr, data);
+    if (raw_result < 0) { errno = (int)-raw_result; ret = -1; }
+    else ret = (int)raw_result;
     error = errno;
 
     if(kernel_set_ucred_authid(mypid, authid)) {
@@ -1330,6 +1334,13 @@ pt_io(pid_t pid, int op, intptr_t addr, void *buf, size_t len) {
   };
 
   if(sys_ptrace(PT_IO, pid, (caddr_t)&iod, 0) == -1) {
+#ifdef __PROSPERO__
+    if(errno == EPERM) {
+      int result = op == PIOD_WRITE_D ? kernel_proc_copyin(pid, buf, addr, len)
+                                     : kernel_proc_copyout(pid, addr, buf, len);
+      if(!result) return 0;
+    }
+#endif
     return -1;
   }
   if(iod.piod_len != len) {
@@ -2256,6 +2267,95 @@ pt_run_stepped(pid_t pid, pid_t tid, const struct reg *bak_reg,
   return jmp_reg->r_rax;
 }
 
+/* Stop immediately after the two-byte syscall instruction. Running through
+ * the wrapper's return also runs its cerror tail, which writes the target
+ * LWP's errno and destroys the raw result/carry that the installer needs. */
+static long
+pt_run_raw_syscall(pid_t pid, pid_t tid, const struct reg *saved,
+                   struct reg *call) {
+  const register_t instruction = call->r_rip;
+  long result = -1;
+  int error = EPROTO, stopped = 1, complete = 0, cleanup_failed = 0;
+
+  if(pt_setregs(tid, call)) {
+    return -1;
+  }
+  if(sys_ptrace(PT_STEP, tid, (caddr_t)1, 0)) {
+    error = errno ? errno : EIO;
+    goto restore;
+  }
+  stopped = 0;
+
+  for(int events = 0; events < 16; ++events) {
+    int status = 0;
+    pid_t waited = pt_wait_timed(pid, &status, PT_STEP_TIMEOUT_MS);
+
+    if(!waited) {
+      error = ETIMEDOUT;
+      break;
+    }
+    if(waited != pid || !WIFSTOPPED(status)) {
+      errno = ESRCH;
+      return -1; /* No stopped process in which registers can be restored. */
+    }
+    stopped = 1;
+    struct ptrace_lwpinfo event = {0};
+    if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)&event, sizeof(event))) {
+      error = errno ? errno : EIO;
+      break;
+    }
+    int sig = WSTOPSIG(status);
+    if(event.pl_lwpid == tid) {
+      if(pt_getregs(tid, call)) {
+        error = errno ? errno : EIO;
+        break;
+      }
+      if((sig == SIGTRAP || sig == SIGSTOP) &&
+         call->r_rip == instruction + 2) {
+        /* Snapshot both before ptrace cleanup resets the installer's errno. */
+        result = (long)call->r_rax;
+        error = (call->r_rflags & 1) ? (int)call->r_rax : 0;
+        if(error < 0 || ((call->r_rflags & 1) && error == 0)) error = EPROTO;
+        complete = 1;
+        break;
+      }
+      if(sig != SIGSTOP || call->r_rip != instruction) {
+        LOG_EPRINTF("Raw syscall unexpected stop: thread=%d signal=%d RIP=%#lx expected=%#lx\n",
+                    (int)tid, sig, (unsigned long)call->r_rip,
+                    (unsigned long)(instruction + 2));
+        error = EPROTO;
+        break;
+      }
+      if(sys_ptrace(PT_STEP, tid, (caddr_t)1, 0)) {
+        error = errno ? errno : EIO;
+        break;
+      }
+    } else {
+      /* Preserve the requested thread's pending step while passing unrelated
+       * events on. Never decode another LWP's registers as the syscall result. */
+      int deliver = (sig == SIGSTOP || sig == SIGTRAP || sig == SIGCONT) ? 0 : sig;
+      if(sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, deliver)) {
+        error = errno ? errno : EIO;
+        break;
+      }
+    }
+    stopped = 0;
+  }
+  if(!stopped && pt_stop_again(pid)) {
+    errno = ESRCH;
+    return -1;
+  }
+
+restore:
+  /* A failed restoration is a transport error, never an EBADF to skip. */
+  cleanup_failed = sys_ptrace(PT_CLEARSTEP, tid, NULL, 0) != 0;
+  if(pt_setregs(tid, saved)) cleanup_failed = 1;
+  if(cleanup_failed) error = EIO;
+  if(!complete && !error) error = EPROTO;
+  errno = error;
+  return error ? -1 : result;
+}
+
 long
 pt_syscall(pid_t pid, int sysno, ...) {
   intptr_t addr = resolve_nid(pid, "HoLVWNanBBc");
@@ -2265,6 +2365,7 @@ pt_syscall(pid_t pid, int sysno, ...) {
   pid_t tid;
 
   if(!addr) {
+    errno = ENOSYS;
     return -1;
   }
   if(pt_uses_caller(pid)) {
@@ -2280,8 +2381,16 @@ pt_syscall(pid_t pid, int sysno, ...) {
     return -1;
   }
 
+  unsigned char instruction[2];
+  if(pt_copyout(pid, addr + 0xa, instruction, sizeof(instruction))) return -1;
+  if(instruction[0] != 0x0f || instruction[1] != 0x05) {
+    errno = ENOSYS;
+    return -1;
+  }
+
   memcpy(&jmp_reg, &bak_reg, sizeof(jmp_reg));
-  pt_below_red_zone(&jmp_reg);
+  /* A single syscall needs neither a synthetic return address nor a stack
+   * write. Its six arguments are passed entirely in registers. */
   jmp_reg.r_rip = addr + 0xa;
   jmp_reg.r_rax = sysno;
 
@@ -2289,7 +2398,7 @@ pt_syscall(pid_t pid, int sysno, ...) {
   pt_arguments(&jmp_reg, 1, ap);
   va_end(ap);
 
-  return pt_run_stepped(pid, tid, &bak_reg, &jmp_reg);
+  return pt_run_raw_syscall(pid, tid, &bak_reg, &jmp_reg);
 }
 
 static long
